@@ -411,7 +411,7 @@ async def _(bot: Bot, event: MessageEvent):
 
 
 async def _run_aggregated_active_reply(bot: Bot, group_id: int):
-    delay = random.randint(5, 60)
+    delay = random.randint(5, 20)
     try:
         await asyncio.sleep(delay)
         if not _is_group_active(group_id):

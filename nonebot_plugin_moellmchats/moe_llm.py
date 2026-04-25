@@ -931,9 +931,9 @@ class MoeLlm:
                     await asyncio.sleep(2 ** (retry_times + 1))
                 try:
                     request_snapshot = json.loads(json.dumps(data, ensure_ascii=False))
-                    self._log_llm_request_payload(
-                        data, tool_round=tool_round, retry_times=retry_times
-                    )
+                    # self._log_llm_request_payload(
+                    #     data, tool_round=tool_round, retry_times=retry_times
+                    # )
                     if current_stream_flag:
                         (
                             success,
@@ -963,53 +963,53 @@ class MoeLlm:
                             self.model_info.get("proxy"),
                             llm_timeout,
                         )
-                    append_llm_debug_record(
-                        "chat",
-                        request=request_snapshot,
-                        response={
-                            "success": success,
-                            "content": result_text,
-                            "tool_calls": tool_calls,
-                            "reasoning_content": reasoning_content,
-                            "raw": getattr(self, "_last_llm_api_response", None),
-                        },
-                        meta={
-                            "model": self.model_info["model"],
-                            "stream": current_stream_flag,
-                            "tool_round": tool_round,
-                            "retry": retry_times + 1,
-                            "temperament": self.temperament,
-                        },
-                    )
+                    # append_llm_debug_record(
+                    #     "chat",
+                    #     request=request_snapshot,
+                    #     response={
+                    #         "success": success,
+                    #         "content": result_text,
+                    #         "tool_calls": tool_calls,
+                    #         "reasoning_content": reasoning_content,
+                    #         "raw": getattr(self, "_last_llm_api_response", None),
+                    #     },
+                    #     meta={
+                    #         "model": self.model_info["model"],
+                    #         "stream": current_stream_flag,
+                    #         "tool_round": tool_round,
+                    #         "retry": retry_times + 1,
+                    #         "temperament": self.temperament,
+                    #     },
+                    # )
                     if success:
                         break
                 except TimeoutError:
                     result_text = "网络超时呐，多半是api反应太慢（"
-                    append_llm_debug_record(
-                        "chat",
-                        request=locals().get("request_snapshot", data),
-                        meta={
-                            "model": self.model_info["model"],
-                            "stream": current_stream_flag,
-                            "tool_round": tool_round,
-                            "retry": retry_times + 1,
-                            "temperament": self.temperament,
-                        },
-                        error=result_text,
-                    )
+                    # append_llm_debug_record(
+                    #     "chat",
+                    #     request=locals().get("request_snapshot", data),
+                    #     meta={
+                    #         "model": self.model_info["model"],
+                    #         "stream": current_stream_flag,
+                    #         "tool_round": tool_round,
+                    #         "retry": retry_times + 1,
+                    #         "temperament": self.temperament,
+                    #     },
+                    #     error=result_text,
+                    # )
                 except Exception:
-                    append_llm_debug_record(
-                        "chat",
-                        request=locals().get("request_snapshot", data),
-                        meta={
-                            "model": self.model_info["model"],
-                            "stream": current_stream_flag,
-                            "tool_round": tool_round,
-                            "retry": retry_times + 1,
-                            "temperament": self.temperament,
-                        },
-                        error=traceback.format_exc(),
-                    )
+                    # append_llm_debug_record(
+                    #     "chat",
+                    #     request=locals().get("request_snapshot", data),
+                    #     meta={
+                    #         "model": self.model_info["model"],
+                    #         "stream": current_stream_flag,
+                    #         "tool_round": tool_round,
+                    #         "retry": retry_times + 1,
+                    #         "temperament": self.temperament,
+                    #     },
+                    #     error=traceback.format_exc(),
+                    # )
                     logger.warning(str(send_message_list))
                     logger.error(traceback.format_exc())
                     continue
