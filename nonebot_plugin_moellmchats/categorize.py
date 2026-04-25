@@ -79,6 +79,12 @@ class Categorize:
                     current_data["messages"][1]["content"] = current_plain
 
                 payload = json.dumps(current_data)
+                logger.info(
+                    "【MoEllmChats Category Request】"
+                    f"model={current_data.get('model')} "
+                    f"retry={try_times + 1}\n"
+                    f"{json.dumps(current_data, ensure_ascii=False, indent=2)}"
+                )
 
                 async with get_session().post(
                     url=category_model_config["url"],

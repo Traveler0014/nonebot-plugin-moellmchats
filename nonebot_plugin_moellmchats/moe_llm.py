@@ -158,6 +158,17 @@ class MoeLlm:
             pass
         return ""
 
+    def _log_llm_request_payload(self, data: dict, *, tool_round: int, retry_times: int):
+        """打印实际发送给聊天模型的请求体，不包含 Authorization 等 header。"""
+        logger.info(
+            "【MoEllmChats LLM Request】"
+            f"model={data.get('model')} "
+            f"stream={data.get('stream')} "
+            f"tool_round={tool_round} "
+            f"retry={retry_times + 1}\n"
+            f"{json.dumps(data, ensure_ascii=False, indent=2)}"
+        )
+
     async def _check_400_error(self, response, request_data=None) -> str:
         """检查是否为400错误及敏感内容拦截，返回错误提示或None"""
         if response.status == 400:
@@ -850,8 +861,6 @@ class MoeLlm:
         send_message_list.insert(0, {"role": "system", "content": system_content})
         # 2. 构建 Payload
         data, current_stream_flag = self._build_payload(send_message_list)
-        # DEBUG
-        logger.debug(json.dumps(data, indent=2, ensure_ascii=False))
 
         headers = {
             "Authorization": self.model_info["key"],
@@ -890,6 +899,9 @@ class MoeLlm:
                     )
                     await asyncio.sleep(2 ** (retry_times + 1))
                 try:
+                    self._log_llm_request_payload(
+                        data, tool_round=tool_round, retry_times=retry_times
+                    )
                     if current_stream_flag:
                         (
                             success,
