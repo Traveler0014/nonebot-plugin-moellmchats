@@ -1,8 +1,11 @@
 import nonebot
 import datetime
 import ujson as json
+import base64
+import hashlib
 from nonebot.log import logger
 from .config import config_parser, config_path
+import nonebot_plugin_localstore as store
 from random import choice
 from pathlib import Path
 from os import listdir
@@ -20,7 +23,10 @@ except ImportError:
 Bot_NICKNAME: str = list(nonebot.get_driver().config.nickname)[0]  # bot的nickname
 # 表情包名字缓存
 _emotions_cache = None
-llm_debug_records_path = config_path / "llm_debug_records.jsonl"
+cache_path = store.get_plugin_cache_dir()
+llm_debug_records_path = cache_path / "llm_debug_records.jsonl"
+image_cache_path = cache_path / "image_cache"
+SUPPORTED_IMAGE_TYPES = {"image/png", "image/jpeg", "image/webp", "image/gif"}
 
 
 def append_llm_debug_record(
@@ -45,6 +51,82 @@ def append_llm_debug_record(
             f.write(json.dumps(record, ensure_ascii=False) + "\n")
     except Exception:
         logger.warning(f"写入 LLM 调试记录失败:\n{format_exc()}")
+
+
+def _detect_image_mime(data: bytes, content_type: str = "") -> str:
+    content_type = (content_type or "").split(";")[0].strip().lower()
+    if content_type in SUPPORTED_IMAGE_TYPES:
+        return content_type
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+        return "image/webp"
+    if data.startswith(b"GIF87a") or data.startswith(b"GIF89a"):
+        return "image/gif"
+    return ""
+
+
+async def prepare_image_data_urls(image_urls: list[str]) -> tuple[dict[str, dict], list[dict]]:
+    """下载并缓存图片，返回原 URL 到 base64 data URL 的映射与错误列表。"""
+    prepared = {}
+    errors = []
+    if not image_urls:
+        return prepared, errors
+
+    image_cache_path.mkdir(parents=True, exist_ok=True)
+    session = get_session()
+    for idx, url in enumerate(image_urls, 1):
+        if not url:
+            errors.append({"index": idx, "url": url, "error": "empty url"})
+            continue
+
+        url_hash = hashlib.sha256(url.encode("utf-8")).hexdigest()
+        cache_file = image_cache_path / f"{url_hash}.json"
+        if cache_file.exists():
+            try:
+                with open(cache_file, "r", encoding="utf-8") as f:
+                    cached = json.load(f)
+                prepared[url] = cached
+                continue
+            except Exception:
+                logger.warning(f"读取图片缓存失败，将重新下载: {cache_file}")
+
+        try:
+            async with session.get(url, timeout=aiohttp.ClientTimeout(total=60)) as resp:
+                if resp.status != 200:
+                    errors.append({"index": idx, "url": url, "error": f"http {resp.status}"})
+                    continue
+                image_bytes = await resp.read()
+                mime = _detect_image_mime(image_bytes, resp.headers.get("Content-Type", ""))
+                if mime not in SUPPORTED_IMAGE_TYPES:
+                    errors.append(
+                        {
+                            "index": idx,
+                            "url": url,
+                            "error": f"unsupported content type: {resp.headers.get('Content-Type', '')}",
+                        }
+                    )
+                    continue
+
+            data_url = f"data:{mime};base64,{base64.b64encode(image_bytes).decode('ascii')}"
+            image_hash = hashlib.sha256(image_bytes).hexdigest()
+            item = {
+                "url": url,
+                "data_url": data_url,
+                "mime": mime,
+                "size": len(image_bytes),
+                "hash": image_hash,
+                "url_hash": url_hash,
+            }
+            with open(cache_file, "w", encoding="utf-8") as f:
+                json.dump(item, f, ensure_ascii=False)
+            prepared[url] = item
+        except Exception as e:
+            errors.append({"index": idx, "url": url, "error": str(e)})
+
+    return prepared, errors
 
 
 # 戳和hello消息

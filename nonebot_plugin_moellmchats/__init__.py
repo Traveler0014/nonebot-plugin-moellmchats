@@ -96,6 +96,13 @@ def _is_group_active(group_id: int) -> bool:
     return time.time() <= group_active_until.get(group_id, 0)
 
 
+def _is_bot_record(record, bot: Bot) -> bool:
+    if not isinstance(record, dict):
+        return False
+    sender_id = str(record.get("sender_id") or record.get("sender_qq") or "")
+    return sender_id in {"ME", str(bot.self_id)}
+
+
 def _cancel_pending_active_reply(group_id: int):
     task = group_pending_active_tasks.pop(group_id, None)
     if task and not task.done():
@@ -617,11 +624,7 @@ async def _inspect_group_contexts():
             group_active_until[group_id] = 0
 
         latest = records[-1]
-        if isinstance(latest, dict):
-            latest_sender_id = str(latest.get("sender_id") or "")
-        else:
-            latest_sender_id = ""
-        if latest_sender_id == str(bot.self_id):
+        if _is_bot_record(latest, bot):
             continue
 
         event = group_last_event.get(group_id)

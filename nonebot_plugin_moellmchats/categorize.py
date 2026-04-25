@@ -29,9 +29,9 @@ class Categorize:
 }}
 【参数说明】：
 - difficulty: "0"(简单常识/闲聊)、"1"(中等逻辑/计算)、"2"(高难度专业/深度分析)。
-- vision_required: 当用户输入中包含"[图片]"字样时必须为 true，否则为 false。
+- vision_required: 当前消息本身包含"[图片]"，或当前消息明确要求查看/分析上下文中的图片时为 true；历史上下文里出现"[图片]"但当前消息没有指向它时为 false。
 - required_plugins: 字符串列表。根据下方插件目录，判断是否必须调用插件（可以多个）。
-- should_reply: 是否应该由机器人回复。若消息是明确与机器人无关的群友闲聊、或不需要机器人介入，则返回 false；其余返回 true。
+- should_reply: 是否应该由机器人回复。只有用户明确向机器人提问/召唤、@机器人、要求看图/分析图、要求执行工具，或上下文中明显需要机器人接话时才为 true。普通群友闲聊、情绪感叹、只发图片但没有提问或召唤、群友之间互相回复，默认 false。
 【可用插件目录】：
 {catalog}
 注：不要自信：大模型没有时间观念，计算能力也有限。若有对应插件请提供。若没有，则保持[]。
@@ -44,6 +44,12 @@ class Categorize:
 
 用户输入："[图片]帮我看看这个图里是什么"
 输出：{{"difficulty": "1", "vision_required": true, "required_plugins": [], "should_reply": true}}
+
+用户输入："[图片]"
+输出：{{"difficulty": "0", "vision_required": true, "required_plugins": [], "should_reply": false}}
+
+用户输入："笑死我了"
+输出：{{"difficulty": "0", "vision_required": false, "required_plugins": [], "should_reply": false}}
 """
         # 判断是否开启 MoE，若未开启（但因为开启了工具走到这里），则使用默认模型（selected_model）
         if model_selector.get_moe():

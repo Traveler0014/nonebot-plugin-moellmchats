@@ -19,6 +19,7 @@ from .utils import (
     get_session,
     render_structured_message_to_plain,
     append_llm_debug_record,
+    prepare_image_data_urls,
 )
 import random
 from .tool_manager import tool_manager
@@ -55,6 +56,8 @@ class MoeLlm:
         self.prompt = temperament_manager.get_temperament_prompt(temperament)
         self.dynamic_context = ""
         self._pending_vision_images: list = []  # 本轮工具调用返回的待处理图片
+        self._vision_payload_error = ""
+        self._image_debug_meta = {}
 
     async def _validate_runtime_model_config(self) -> str | None:
         is_valid, warnings = model_selector.validate_model_config(persist=True)
@@ -222,6 +225,65 @@ class MoeLlm:
             return error_reply
 
         return None
+
+    def _mark_selected_vision_model(self, model_info: dict | None) -> dict | None:
+        if model_info:
+            model_info["_selected_as_vision_model"] = True
+        return model_info
+
+    def _current_model_accepts_images(self) -> bool:
+        return bool(
+            self.model_info.get("is_vision")
+            or self.model_info.get("_selected_as_vision_model")
+        )
+
+    def _collect_recent_context_image_urls(self, limit: int = 4) -> list[str]:
+        if not hasattr(self.event, "group_id"):
+            return []
+
+        urls = []
+        seen = set()
+        for record in reversed(context_dict[self.event.group_id]):
+            if not isinstance(record, dict):
+                continue
+            for seg in reversed(record.get("segments") or []):
+                if seg.get("type") != "image":
+                    continue
+                url = seg.get("url")
+                if not url or url in seen:
+                    continue
+                seen.add(url)
+                urls.append(url)
+                if len(urls) >= limit:
+                    return list(reversed(urls))
+        return list(reversed(urls))
+
+    def _build_category_plain(self, plain: str) -> str:
+        if not hasattr(self.event, "group_id"):
+            return plain
+
+        records = list(context_dict[self.event.group_id])[-5:]
+        if not records:
+            return plain
+
+        rendered = []
+        for item in records:
+            if isinstance(item, dict):
+                rendered.append(
+                    render_structured_message_to_plain(item, mode="group_context")
+                )
+            else:
+                rendered.append(str(item))
+        if not rendered:
+            return plain
+
+        return (
+            "以下是最近群聊上下文。请只判断最后一条消息是否需要机器人回复、"
+            "是否需要视觉能力，以及需要哪些工具。历史中的 [图片] 只表示上下文里出现过图片；"
+            "只有最后一条消息包含图片，或最后一条消息明确要求查看/分析上下文中的图片时，"
+            "vision_required 才应为 true。\n"
+            + "\n".join(rendered)
+        )
 
     async def stream_llm_chat(
         self, session, url, headers, data, proxy, is_segment=False, timeout=None
@@ -467,6 +529,7 @@ class MoeLlm:
         """预处理：获取模型信息、处理难度分类与视觉判断"""
         self.required_plugins = []
         self.should_reply = True
+        category_plain = self._build_category_plain(plain)
         # 1. 绝对的客观事实：只要真实提取到了图片URL，就必定触发视觉处理，不再完全依赖大模型分类判断
         has_image = bool(self.messages_handler.current_images)
         if (
@@ -474,7 +537,7 @@ class MoeLlm:
             or model_selector.get_web_search()
             or model_selector.get_use_tools()
         ):
-            category = Categorize(plain)
+            category = Categorize(category_plain)
             category_result = await category.get_category()
             if isinstance(category_result, str):
                 return category_result
@@ -490,12 +553,22 @@ class MoeLlm:
                     f"难度：{difficulty}, 视觉：{vision_required}, 需要插件：{required_plugins}, should_reply: {self.should_reply}"
                 )
                 self.required_plugins = required_plugins
+                if not self.messages_handler.current_images and vision_required:
+                    history_image_urls = self._collect_recent_context_image_urls()
+                    if history_image_urls:
+                        self.messages_handler.current_images = history_image_urls
+                        has_image = True
+                        logger.info(
+                            f"从群聊上下文补充 {len(history_image_urls)} 张历史图片给视觉模型"
+                        )
                 has_image = has_image or vision_required
                 # 无论是否开启MoE，只要触发视觉且有图片，优先走视觉模型
                 if has_image:
                     vision_model_key = model_selector.model_config.get("vision_model")
                     if vision_model_key:
-                        self.model_info = model_selector.get_model("vision_model")
+                        self.model_info = self._mark_selected_vision_model(
+                            model_selector.get_model("vision_model")
+                        )
                         logger.info(
                             f"触发视觉任务，切换至视觉模型: {self.model_info['model']}"
                         )
@@ -550,22 +623,54 @@ class MoeLlm:
 
         return "".join(parts)
 
-    def _build_payload(self, send_message_list: list) -> tuple[dict, bool]:
+    async def _build_payload(self, send_message_list: list) -> tuple[dict, bool]:
         """构建发给大模型的 payload 与工具 schema"""
-        if self.model_info.get("is_vision") and self.messages_handler.current_images:
+        if self._current_model_accepts_images() and self.messages_handler.current_images:
             logger.info(
                 f"检测到多模态模型 {self.model_info['model']} 且存在图片，正在构建多模态请求..."
             )
             current_msg = send_message_list[-1]
-            vision_content = [{"type": "text", "text": current_msg["content"]}]
-            for img_url in self.messages_handler.current_images:
-                vision_content.append(
-                    {"type": "image_url", "image_url": {"url": img_url}}
-                )
+            image_data_map, image_errors = await prepare_image_data_urls(
+                self.messages_handler.current_images
+            )
+            if not image_data_map:
+                self._vision_payload_error = "图片未成功传给视觉模型，我现在看不到图。"
+            vision_content = self._build_ordered_vision_content(
+                current_msg, image_data_map
+            )
+            self._image_debug_meta = {
+                "image_count": len(self.messages_handler.current_images),
+                "is_vision_model": self._current_model_accepts_images(),
+                "image_data_url_count": len(image_data_map),
+                "image_prepare_errors": image_errors,
+                "images": [
+                    {
+                        "url": item.get("url"),
+                        "data_url": item.get("data_url"),
+                        "mime": item.get("mime"),
+                        "size": item.get("size"),
+                        "hash": item.get("hash"),
+                        "segment_index": item.get("segment_index"),
+                        "in_payload": item.get("in_payload", False),
+                    }
+                    for item in image_data_map.values()
+                ],
+            }
             send_message_list[-1] = {
                 "role": current_msg["role"],
                 "content": vision_content,
             }
+        elif self.messages_handler.current_images:
+            self._image_debug_meta = {
+                "image_count": len(self.messages_handler.current_images),
+                "is_vision_model": self._current_model_accepts_images(),
+                "image_data_url_count": 0,
+                "image_prepare_errors": [
+                    {"error": "selected model is not a vision model"}
+                ],
+                "images": [],
+            }
+            self._vision_payload_error = "当前模型看不到图片，请切换或配置视觉模型后再试。"
 
         current_stream_flag = self.model_info.get("stream", False)
         data = {
@@ -634,6 +739,75 @@ class MoeLlm:
         if current_stream_flag:
             data["stream_options"] = {"include_usage": True}
         return data, current_stream_flag
+
+    def _build_ordered_vision_content(
+        self, current_msg: dict, image_data_map: dict[str, dict]
+    ) -> list:
+        record = self.format_message_dict.get("structured_record") or {}
+        segments = record.get("segments") or []
+        rendered_lines = str(current_msg.get("content", "")).splitlines()
+        header = rendered_lines[0] if rendered_lines else ""
+        reply_text = (record.get("reply_text") or "").strip()
+        reply_user = record.get("reply_user") or {}
+        reply_context = ""
+        if reply_text:
+            reply_name = reply_user.get("name") or reply_user.get("qq") or "被引用者"
+            reply_context = f"\n[引用消息: {reply_name}说「{reply_text}」]"
+        content = [
+            {
+                "type": "text",
+                "text": (
+                    "以下消息中的图片已作为 image_url 附加。请基于实际图片内容回答；"
+                    "如果无法读取图片，不要假装看见。\n"
+                    f"{header}{reply_context}"
+                ),
+            }
+        ]
+        image_index = 0
+        used_urls = set()
+        for segment_index, seg in enumerate(segments):
+            seg_type = seg.get("type")
+            if seg_type == "text" and seg.get("text"):
+                content.append({"type": "text", "text": seg["text"]})
+            elif seg_type == "at":
+                content.append(
+                    {
+                        "type": "text",
+                        "text": f"@{seg.get('name') or seg.get('qq') or '提及对象'}",
+                    }
+                )
+            elif seg_type == "image":
+                image_index += 1
+                image_ref = f"[图片#{image_index}]"
+                content.append({"type": "text", "text": image_ref})
+                url = seg.get("url")
+                image_info = image_data_map.get(url)
+                if image_info:
+                    image_info["segment_index"] = segment_index
+                    image_info["in_payload"] = True
+                    used_urls.add(url)
+                    content.append(
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": image_info["data_url"]},
+                        }
+                    )
+                else:
+                    content.append(
+                        {"type": "text", "text": f"{image_ref} 未成功加载，不能据此判断。"}
+                    )
+
+        for url, image_info in image_data_map.items():
+            if url in used_urls:
+                continue
+            image_index += 1
+            image_info["segment_index"] = None
+            image_info["in_payload"] = True
+            content.append({"type": "text", "text": f"[图片#{image_index}]"})
+            content.append(
+                {"type": "image_url", "image_url": {"url": image_info["data_url"]}}
+            )
+        return content
 
     def _render_history_placeholders(self, text: str) -> str:
         """把本轮临时 @ 占位符转成可读文本，避免污染后续上下文。"""
@@ -891,7 +1065,22 @@ class MoeLlm:
         # 将动态上下文追加到系统提示末尾，避免部分模型不支持多条 system 消息
         send_message_list.insert(0, {"role": "system", "content": system_content})
         # 2. 构建 Payload
-        data, current_stream_flag = self._build_payload(send_message_list)
+        data, current_stream_flag = await self._build_payload(send_message_list)
+        if self._vision_payload_error:
+            append_llm_debug_record(
+                "chat",
+                request=data,
+                meta={
+                    "model": self.model_info["model"],
+                    "stream": current_stream_flag,
+                    "tool_round": 0,
+                    "retry": 0,
+                    "temperament": self.temperament,
+                    **self._image_debug_meta,
+                },
+                error=self._vision_payload_error,
+            )
+            return self._vision_payload_error
 
         headers = {
             "Authorization": self.model_info["key"],
@@ -963,53 +1152,56 @@ class MoeLlm:
                             self.model_info.get("proxy"),
                             llm_timeout,
                         )
-                    # append_llm_debug_record(
-                    #     "chat",
-                    #     request=request_snapshot,
-                    #     response={
-                    #         "success": success,
-                    #         "content": result_text,
-                    #         "tool_calls": tool_calls,
-                    #         "reasoning_content": reasoning_content,
-                    #         "raw": getattr(self, "_last_llm_api_response", None),
-                    #     },
-                    #     meta={
-                    #         "model": self.model_info["model"],
-                    #         "stream": current_stream_flag,
-                    #         "tool_round": tool_round,
-                    #         "retry": retry_times + 1,
-                    #         "temperament": self.temperament,
-                    #     },
-                    # )
+                    append_llm_debug_record(
+                        "chat",
+                        request=request_snapshot,
+                        response={
+                            "success": success,
+                            "content": result_text,
+                            "tool_calls": tool_calls,
+                            "reasoning_content": reasoning_content,
+                            "raw": getattr(self, "_last_llm_api_response", None),
+                        },
+                        meta={
+                            "model": self.model_info["model"],
+                            "stream": current_stream_flag,
+                            "tool_round": tool_round,
+                            "retry": retry_times + 1,
+                            "temperament": self.temperament,
+                            **self._image_debug_meta,
+                        },
+                    )
                     if success:
                         break
                 except TimeoutError:
                     result_text = "网络超时呐，多半是api反应太慢（"
-                    # append_llm_debug_record(
-                    #     "chat",
-                    #     request=locals().get("request_snapshot", data),
-                    #     meta={
-                    #         "model": self.model_info["model"],
-                    #         "stream": current_stream_flag,
-                    #         "tool_round": tool_round,
-                    #         "retry": retry_times + 1,
-                    #         "temperament": self.temperament,
-                    #     },
-                    #     error=result_text,
-                    # )
+                    append_llm_debug_record(
+                        "chat",
+                        request=locals().get("request_snapshot", data),
+                        meta={
+                            "model": self.model_info["model"],
+                            "stream": current_stream_flag,
+                            "tool_round": tool_round,
+                            "retry": retry_times + 1,
+                            "temperament": self.temperament,
+                            **self._image_debug_meta,
+                        },
+                        error=result_text,
+                    )
                 except Exception:
-                    # append_llm_debug_record(
-                    #     "chat",
-                    #     request=locals().get("request_snapshot", data),
-                    #     meta={
-                    #         "model": self.model_info["model"],
-                    #         "stream": current_stream_flag,
-                    #         "tool_round": tool_round,
-                    #         "retry": retry_times + 1,
-                    #         "temperament": self.temperament,
-                    #     },
-                    #     error=traceback.format_exc(),
-                    # )
+                    append_llm_debug_record(
+                        "chat",
+                        request=locals().get("request_snapshot", data),
+                        meta={
+                            "model": self.model_info["model"],
+                            "stream": current_stream_flag,
+                            "tool_round": tool_round,
+                            "retry": retry_times + 1,
+                            "temperament": self.temperament,
+                            **self._image_debug_meta,
+                        },
+                        error=traceback.format_exc(),
+                    )
                     logger.warning(str(send_message_list))
                     logger.error(traceback.format_exc())
                     continue
@@ -1025,7 +1217,9 @@ class MoeLlm:
 
                 # 若插件返回了图片，自动切换至视觉模型并注入图片消息
                 if self._pending_vision_images:
-                    vision_model_info = model_selector.get_model("vision_model")
+                    vision_model_info = self._mark_selected_vision_model(
+                        model_selector.get_model("vision_model")
+                    )
                     if vision_model_info:
                         logger.info(
                             f"插件返回图片，自动切换至视觉模型: {vision_model_info['model']}"
