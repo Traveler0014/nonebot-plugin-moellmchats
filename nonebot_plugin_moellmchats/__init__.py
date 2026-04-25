@@ -4,6 +4,8 @@ from nonebot.rule import to_me
 from nonebot.permission import SUPERUSER
 from nonebot.params import CommandArg
 import asyncio
+import nonebot
+import time
 from nonebot.adapters.onebot.v11 import (
     GROUP,
     Message,
@@ -17,15 +19,19 @@ import random
 from nonebot import get_driver
 
 require("nonebot_plugin_localstore")
+require("nonebot_plugin_apscheduler")
+from nonebot_plugin_apscheduler import scheduler
 from .utils import (
     get_reply_messages,
     format_message,
     init_session,
     close_session,
+    render_structured_message_to_plain,
 )
 from collections import defaultdict
 
 from . import moe_llm as llm
+from .categorize import Categorize
 from .model_selector import model_selector
 from .temperament_manager import temperament_manager
 from .config import config_parser
@@ -56,29 +62,75 @@ __plugin_meta__ = PluginMetadata(
 
 cd = defaultdict(int)
 is_repeat_ask_dict = defaultdict(bool)  # 记录是否重复提问
+group_active_until = defaultdict(int)
+group_last_message_at = defaultdict(int)
+group_last_event: dict[int, GroupMessageEvent] = {}
+group_running_locks: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
+ACTIVE_WINDOW_SECONDS = 300
 
 message_matcher = on_message(permission=GROUP, priority=1, block=False)
 
 
 @message_matcher.handle()
 async def context_dict_func(bot: Bot, event: MessageEvent):
-    if event.message.extract_plain_text().strip():  # 有文字才记录
-        if message_dict := await format_message(event, bot):
-            sender_name = event.sender.card or event.sender.nickname
-            message_text = "".join(message_dict["text"])
-            reply_text = (message_dict.get("reply") or "").strip()
-            reply_user = message_dict.get("reply_user") or {}
-            if reply_text and reply_user:
-                reply_name = reply_user.get("name") or reply_user.get("qq") or "被引用者"
-                message_text = f"[引用消息: {reply_name}说「{reply_text}」] {message_text}"
-            llm.context_dict[event.group_id].append(
-                f"[{sender_name}] {message_text}"
-            )
+    now_ts = int(getattr(event, "time", 0) or time.time())
+    group_last_message_at[event.group_id] = now_ts
+    group_last_event[event.group_id] = event
+    if message_dict := await format_message(event, bot):
+        record = message_dict.get("structured_record")
+        if record and (
+            record.get("segments")
+            or record.get("reply_message_id")
+            or record.get("reply_text")
+        ):
+            llm.context_dict[event.group_id].append(record)
         # 概率主动发
         # if random.randint(1, 100) == 1:
         #     llm = llm.MoeLlm(
         # bot, event, message_dict,is_objective=True, temperament='默认')
         #     reply = await llm.handle_llm()
+
+
+def _is_group_active(group_id: int) -> bool:
+    return time.time() <= group_active_until.get(group_id, 0)
+
+
+def _has_trigger_payload(format_message_dict: dict) -> bool:
+    if not format_message_dict:
+        return False
+    if (format_message_dict.get("text") and "".join(format_message_dict["text"]).strip()):
+        return True
+    return bool(
+        format_message_dict.get("images")
+        or format_message_dict.get("reply")
+        or format_message_dict.get("mentions")
+    )
+
+
+def _append_bot_record_to_context(bot: Bot, event: MessageEvent, user_id: int):
+    if not isinstance(event, GroupMessageEvent):
+        return
+    assistant_content = ""
+    if user_id in messages_dict and messages_dict[user_id]:
+        assistant_content = (
+            messages_dict[user_id][-1].get_assistant_msg().get("content", "")
+        )
+    record = {
+        "message_id": "",
+        "timestamp": int(time.time()),
+        "sender_qq": str(bot.self_id),
+        "sender_id": str(bot.self_id),
+        "sender_name": "Bot",
+        "message_type": "text",
+        "segments": [{"type": "text", "text": assistant_content or "（机器人已回复）"}],
+        "message_types": ["text"],
+        "reply_message_id": str(getattr(event, "message_id", "") or ""),
+        "reply_text": "",
+        "reply_user": {},
+        "mentions": [],
+    }
+    llm.context_dict[event.group_id].append(record)
+    group_last_message_at[event.group_id] = int(time.time())
 
 
 async def chat_rule(bot: Bot, event: MessageEvent) -> bool:
@@ -240,38 +292,83 @@ async def _(bot: Bot, event: MessageEvent, args: Message = CommandArg()):
 
 
 async def handle_llm(
-    bot: Bot, event: MessageEvent, matcher, format_message_dict: dict, is_ai=False
+    bot: Bot,
+    event: MessageEvent,
+    matcher=None,
+    format_message_dict: dict | None = None,
+    is_ai=False,
+    skip_cd: bool = False,
 ):
+    if format_message_dict is None:
+        format_message_dict = await format_message(event, bot)
+    if not _has_trigger_payload(format_message_dict):
+        if matcher:
+            await matcher.finish(Message(random.choice(get_reply_messages("hello"))))
+        else:
+            await bot.send(event, Message(random.choice(get_reply_messages("hello"))))
+        return False
+
     # 获取消息文本
     user_id = event.sender.user_id
-    if event.time - cd[user_id] < config_parser.get_config("cd_seconds"):
+    if (not skip_cd) and event.time - cd[user_id] < config_parser.get_config("cd_seconds"):
         sender_name = getattr(event.sender, "card", None) or event.sender.nickname
         if is_repeat_ask_dict[user_id]:
-            await matcher.finish(
-                f"{sender_name}的llm对话cd中, 将会在{config_parser.get_config('cd_seconds') - (event.time-cd[user_id])}秒后自动回答，请不要重复提问~"
-            )
-        await matcher.send(
-            f"{sender_name}的llm对话cd中, 将会在{config_parser.get_config('cd_seconds') - (event.time-cd[user_id])}秒后自动回答，请不要重复提问~"
-        )
+            tip = f"{sender_name}的llm对话cd中, 将会在{config_parser.get_config('cd_seconds') - (event.time-cd[user_id])}秒后自动回答，请不要重复提问~"
+            if matcher:
+                await matcher.finish(tip)
+            await bot.send(event, tip)
+            return False
+        tip = f"{sender_name}的llm对话cd中, 将会在{config_parser.get_config('cd_seconds') - (event.time-cd[user_id])}秒后自动回答，请不要重复提问~"
+        if matcher:
+            await matcher.send(tip)
+        else:
+            await bot.send(event, tip)
         is_repeat_ask_dict[user_id] = True
         await asyncio.sleep(
             max(0, config_parser.get_config("cd_seconds") - (event.time - cd[user_id]))
         )
-    cd[user_id] = event.time
+    if not skip_cd:
+        cd[user_id] = event.time
     if is_ai:
         temp = "ai助手"
     else:
         temp = temperament_manager.get_temperament(user_id)
         if not temp:
-            await matcher.finish("出错了，赶快喊机器人主人来修复一下吧~")
+            if matcher:
+                await matcher.finish("出错了，赶快喊机器人主人来修复一下吧~")
+            else:
+                await bot.send(event, "出错了，赶快喊机器人主人来修复一下吧~")
+            return False
     llm_chat = llm.MoeLlm(bot, event, format_message_dict, temperament=temp)
-    is_finished = await llm_chat.get_llm_chat()
+    group_lock = None
+    if isinstance(event, GroupMessageEvent):
+        group_lock = group_running_locks[event.group_id]
+        if group_lock.locked():
+            return False
+    if group_lock:
+        async with group_lock:
+            is_finished = await llm_chat.get_llm_chat()
+    else:
+        is_finished = await llm_chat.get_llm_chat()
+
     is_repeat_ask_dict[user_id] = False  # 重复提问判定就不用了
     if isinstance(is_finished, str):  # 表示失败，失败描述文字
-        cd[user_id] = 0
-        await matcher.finish(is_finished)
+        if not skip_cd:
+            cd[user_id] = 0
+        if matcher:
+            await matcher.finish(is_finished)
+        else:
+            await bot.send(event, is_finished)
+        return False
     elif not is_finished:  # 失败后cd回0
-        cd[user_id] = 0
+        if not skip_cd:
+            cd[user_id] = 0
+        return False
+
+    if isinstance(event, GroupMessageEvent):
+        group_active_until[event.group_id] = int(time.time()) + ACTIVE_WINDOW_SECONDS
+        _append_bot_record_to_context(bot, event, user_id)
+    return True
 
 
 llm_matcher = on_message(
@@ -283,13 +380,25 @@ llm_matcher = on_message(
 
 @llm_matcher.handle()
 async def _(bot: Bot, event: MessageEvent):
-    if event.message.extract_plain_text().strip():
-        format_message_dict = await format_message(event, bot)
-    else:
-        await llm_matcher.finish(
-            Message(random.choice(get_reply_messages("hello")))
-        )  # 没有就选一个卖萌回复
+    format_message_dict = await format_message(event, bot)
+    if not _has_trigger_payload(format_message_dict):
+        await llm_matcher.finish(Message(random.choice(get_reply_messages("hello"))))
     await handle_llm(bot, event, llm_matcher, format_message_dict, is_ai=False)
+
+
+active_llm_matcher = on_message(permission=GROUP, priority=100, block=True)
+
+
+@active_llm_matcher.handle()
+async def _(bot: Bot, event: GroupMessageEvent):
+    if getattr(event, "to_me", False):
+        return
+    if not _is_group_active(event.group_id):
+        return
+    format_message_dict = await format_message(event, bot)
+    if not _has_trigger_payload(format_message_dict):
+        return
+    await handle_llm(bot, event, active_llm_matcher, format_message_dict, is_ai=False)
 
 
 if config_parser.get_config("fastai_enabled"):
@@ -432,6 +541,63 @@ async def _auto_fetch_models():
     asyncio.create_task(model_selector.fetch_models_from_providers())
 
 
+@scheduler.scheduled_job("interval", seconds=300, id="moellmchats_context_inspector")
+async def _inspect_group_contexts():
+    bots = nonebot.get_bots()
+    if not bots:
+        return
+    bot = next(iter(bots.values()))
+    now_ts = int(time.time())
+
+    for group_id, records in list(llm.context_dict.items()):
+        if not records:
+            continue
+        if now_ts - int(group_last_message_at.get(group_id, 0)) > ACTIVE_WINDOW_SECONDS:
+            group_active_until[group_id] = 0
+
+        latest = records[-1]
+        if isinstance(latest, dict):
+            latest_sender_id = str(latest.get("sender_id") or "")
+        else:
+            latest_sender_id = ""
+        if latest_sender_id == str(bot.self_id):
+            continue
+
+        event = group_last_event.get(group_id)
+        if event is None:
+            continue
+        if group_running_locks[group_id].locked():
+            continue
+
+        rendered_recent = []
+        for item in list(records)[-5:]:
+            if isinstance(item, dict):
+                rendered_recent.append(
+                    render_structured_message_to_plain(item, mode="group_context")
+                )
+            else:
+                rendered_recent.append(str(item))
+        category_input = "\n".join(rendered_recent)
+        category_result = await Categorize(category_input).get_category()
+        if not isinstance(category_result, tuple):
+            continue
+        should_reply = bool(category_result[3]) if len(category_result) >= 4 else True
+        if not should_reply:
+            continue
+
+        format_message_dict = await format_message(event, bot)
+        if not _has_trigger_payload(format_message_dict):
+            continue
+        await handle_llm(
+            bot,
+            event,
+            matcher=None,
+            format_message_dict=format_message_dict,
+            is_ai=False,
+            skip_cd=True,
+        )
+
+
 # 超级管理员可手动触发模型刷新
 refresh_models_matcher = on_command(
     "刷新模型", aliases={"刷新模型列表"}, permission=SUPERUSER, priority=10, block=True
@@ -524,6 +690,9 @@ async def _():
     llm.context_dict.clear()  # 清空所有群聊的群聊环境记忆
     cd.clear()
     is_repeat_ask_dict.clear()
+    group_active_until.clear()
+    group_last_message_at.clear()
+    group_last_event.clear()
 
     await reset_all_matcher.finish("已清空所有用户的上下文及群聊环境记忆！")
 

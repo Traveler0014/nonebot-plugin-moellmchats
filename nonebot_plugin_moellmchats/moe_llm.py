@@ -12,7 +12,13 @@ from .model_selector import model_selector
 from .messages_handler import MessagesHandler
 from .config import config_parser
 from .temperament_manager import temperament_manager
-from .utils import get_emotions_names, get_emotion, parse_emotion, get_session
+from .utils import (
+    get_emotions_names,
+    get_emotion,
+    parse_emotion,
+    get_session,
+    render_structured_message_to_plain,
+)
 import random
 from .tool_manager import tool_manager
 from .event_simulator import event_simulator
@@ -74,7 +80,17 @@ class MoeLlm:
                 if context_dict[self.event.group_id]:
                     dynamic_context_parts.append("Recent_Chat_Log:")
                     context_dict_ = list(context_dict[self.event.group_id])[:-1]
-                    dynamic_context_parts.append("\n".join(context_dict_))
+                    rendered_logs = []
+                    for item in context_dict_:
+                        if isinstance(item, dict):
+                            rendered_logs.append(
+                                render_structured_message_to_plain(
+                                    item, mode="group_context"
+                                )
+                            )
+                        else:
+                            rendered_logs.append(str(item))
+                    dynamic_context_parts.append("\n".join(rendered_logs))
             else:
                 dynamic_context_parts.append(
                     f"Environment: Private Chat.{emotion_prompt}"
@@ -411,6 +427,7 @@ class MoeLlm:
     async def _prepare_model_info(self, plain: str):
         """预处理：获取模型信息、处理难度分类与视觉判断"""
         self.required_plugins = []
+        self.should_reply = True
         # 1. 绝对的客观事实：只要真实提取到了图片URL，就必定触发视觉处理，不再完全依赖大模型分类判断
         has_image = bool(self.messages_handler.current_images)
         if (
@@ -423,9 +440,15 @@ class MoeLlm:
             if isinstance(category_result, str):
                 return category_result
             if isinstance(category_result, tuple):
-                difficulty, vision_required, required_plugins = category_result
+                if len(category_result) >= 4:
+                    difficulty, vision_required, required_plugins, should_reply = (
+                        category_result
+                    )
+                    self.should_reply = bool(should_reply)
+                else:
+                    difficulty, vision_required, required_plugins = category_result
                 logger.info(
-                    f"难度：{difficulty}, 视觉：{vision_required}, 需要插件：{required_plugins}"
+                    f"难度：{difficulty}, 视觉：{vision_required}, 需要插件：{required_plugins}, should_reply: {self.should_reply}"
                 )
                 self.required_plugins = required_plugins
                 has_image = has_image or vision_required

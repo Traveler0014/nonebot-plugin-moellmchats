@@ -1,6 +1,7 @@
 from collections import defaultdict, deque
 import time
 from .config import config_parser
+from .utils import render_structured_message_to_plain
 
 messages_dict = defaultdict(
     lambda: deque(maxlen=config_parser.get_config("max_user_history"))
@@ -88,7 +89,8 @@ class MessagesHandler:
             ):
                 quote_is_previous_assistant = True
 
-        plain = "".join(format_message_dict["text"])
+        structured_record = dict(format_message_dict.get("structured_record") or {})
+        plain = render_structured_message_to_plain(structured_record, mode="llm_user")
         if reply_text and reply_user and not quote_is_previous_assistant:
             reply_name = reply_user.get("name") or reply_user.get("qq") or "被引用者"
             current_name = (
@@ -98,7 +100,11 @@ class MessagesHandler:
                 f"[引用消息: {reply_name}说「{reply_text}」；"
                 f"当前提问者是{current_name}，请回复当前提问者]\n{plain}"
             )
-        self.new_user_msg = {"role": "user", "content": plain}  # 最新的问题
+        self.new_user_msg = {
+            "role": "user",
+            "content": plain,
+            "structured_record": structured_record,
+        }  # 最新的问题
         self.messages_entity.add_user_msg(
             self.new_user_msg
         )  # 添加用户问题，之后再处理回答
@@ -110,7 +116,11 @@ class MessagesHandler:
     def get_send_message_list(self, supports_tools: bool = True) -> list:
         result = []
         for messages_entity in self.messages_entity_list:
-            user_msg = messages_entity.get_user_msg()
+            user_msg = dict(messages_entity.get_user_msg() or {})
+            if user_msg.get("structured_record"):
+                user_msg["content"] = render_structured_message_to_plain(
+                    user_msg["structured_record"], mode="llm_user"
+                )
             result.append(user_msg)
             # 插入该轮的工具交换消息（如有）
             if messages_entity.tool_messages:
@@ -118,13 +128,18 @@ class MessagesHandler:
                     result.extend(messages_entity.tool_messages)
                 elif flattened := _flatten_tool_messages(messages_entity.tool_messages):
                     result.append(flattened)
-            ast_msg = messages_entity.get_assistant_msg()
+            ast_msg = dict(messages_entity.get_assistant_msg() or {})
             # 拦截历史记录中的空 content，替换为占位符，防止触发 400
             if "content" not in ast_msg or not ast_msg["content"]:
                 ast_msg["content"] = "（执行完毕）"
             result.append(ast_msg)
 
-        result.append(self.messages_entity.get_user_msg())
+        current_user_msg = dict(self.messages_entity.get_user_msg() or {})
+        if current_user_msg.get("structured_record"):
+            current_user_msg["content"] = render_structured_message_to_plain(
+                current_user_msg["structured_record"], mode="llm_user"
+            )
+        result.append(current_user_msg)
         return result
 
     # 后处理

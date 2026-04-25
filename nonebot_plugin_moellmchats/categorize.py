@@ -12,36 +12,38 @@ class Categorize:
     def __init__(self, plain):
         self.plain = plain
 
-    async def get_category(self) -> tuple[str, bool, list] | str | bool:
+    async def get_category(self) -> tuple[str, bool, list, bool] | str | bool:
         if model_selector.get_use_tools() or model_selector.get_web_search():
             catalog = tool_manager.get_brief_catalog()
             logger.debug(catalog)
         else:
             catalog = "当前工具调用与联网功能均已关闭，无需返回任何插件。"
             
-        prompt = f"""你的任务是评估用户的输入，拆解执行步骤，并以此判断需要的工具。判断是否需要视觉（注意在不提及搜图时，就单纯使用视觉而不是搜图工具）。你永远不回答该问题，只需返回一个 JSON 结构（不是md格式，有三对键值），如下：
+        prompt = f"""你的任务是评估用户的输入，拆解执行步骤，并以此判断需要的工具。判断是否需要视觉（注意在不提及搜图时，就单纯使用视觉而不是搜图工具）。你永远不回答该问题，只需返回一个 JSON 结构（不是md格式，有四对键值），如下：
 
 {{
   "difficulty": "0 | 1 | 2",
   "vision_required": true | false,
-  "required_plugins": []
+  "required_plugins": [],
+  "should_reply": true | false
 }}
 【参数说明】：
 - difficulty: "0"(简单常识/闲聊)、"1"(中等逻辑/计算)、"2"(高难度专业/深度分析)。
 - vision_required: 当用户输入中包含"[图片]"字样时必须为 true，否则为 false。
 - required_plugins: 字符串列表。根据下方插件目录，判断是否必须调用插件（可以多个）。
+- should_reply: 是否应该由机器人回复。若消息是明确与机器人无关的群友闲聊、或不需要机器人介入，则返回 false；其余返回 true。
 【可用插件目录】：
 {catalog}
 注：不要自信：大模型没有时间观念，计算能力也有限。若有对应插件请提供。若没有，则保持[]。
 【示例】：
 用户输入："今天北京天气怎么样？"
-输出：{{"difficulty": "0", "vision_required": false, "required_plugins": ["web_search"]}}
+输出：{{"difficulty": "0", "vision_required": false, "required_plugins": ["web_search"], "should_reply": true}}
 
 用户输入："你觉得人工智能会取代人类吗？"
-输出：{{"difficulty": "2", "vision_required": false, "required_plugins": []}}
+输出：{{"difficulty": "2", "vision_required": false, "required_plugins": [], "should_reply": true}}
 
 用户输入："[图片]帮我看看这个图里是什么"
-输出：{{"difficulty": "1", "vision_required": true, "required_plugins": []}}
+输出：{{"difficulty": "1", "vision_required": true, "required_plugins": [], "should_reply": true}}
 """
         # 判断是否开启 MoE，若未开启（但因为开启了工具走到这里），则使用默认模型（selected_model）
         if model_selector.get_moe():
@@ -112,6 +114,7 @@ class Categorize:
                         str(result_dict["difficulty"]),
                         result_dict["vision_required"],
                         result_dict.get("required_plugins", []),
+                        bool(result_dict.get("should_reply", True)),
                     )
                 elif (
                     response.get("code") == "DataInspectionFailed"

@@ -1,4 +1,5 @@
 import nonebot
+import datetime
 from nonebot.log import logger
 from .config import config_parser, config_path
 from random import choice
@@ -160,7 +161,9 @@ async def format_message(event, bot) -> dict:
     }
 
     # 1. 处理回复消息
+    reply_message_id = None
     if reply := getattr(event, "reply", None):
+        reply_message_id = str(getattr(reply, "message_id", "") or "")
         reply_segments = []
         for seg in event.reply.message:
             if seg.type == "text":
@@ -193,6 +196,7 @@ async def format_message(event, bot) -> dict:
             logger.warning("获取回复消息图片失败")
 
     # 2. 处理当前消息
+    segments = []
     for msgseg in event.get_message():
         if msgseg.type == "at":
             qq = str(msgseg.data.get("qq"))
@@ -200,18 +204,49 @@ async def format_message(event, bot) -> dict:
                 name = await get_member_name(event.group_id, qq, bot)
                 mentions.append({"qq": qq, "name": name})
                 text_message.append(name)
+                segments.append({"type": "at", "qq": qq, "name": name})
         elif msgseg.type == "image":
             text_message.append("[图片]")
             if url := msgseg.data.get("url"):
                 image_urls.append(url)
+                segments.append({"type": "image", "url": url})
+            else:
+                segments.append({"type": "image"})
         elif msgseg.type == "face":
             pass
         elif msgseg.type == "text":
             if plain := msgseg.data.get("text", ""):
                 if plain.startswith("ai"):
                     text_message.append(plain[2:])
+                    segments.append({"type": "text", "text": plain[2:]})
                 else:
                     text_message.append(plain)
+                    segments.append({"type": "text", "text": plain})
+
+    sender_qq = str(getattr(sender, "user_id", getattr(event, "user_id", "")))
+    sender_name = (
+        getattr(sender, "card", None)
+        or getattr(sender, "nickname", None)
+        or sender_qq
+    )
+    message_id = str(getattr(event, "message_id", "") or "")
+    timestamp = int(getattr(event, "time", 0) or 0)
+    message_types = sorted({seg.get("type", "unknown") for seg in segments}) or ["unknown"]
+    message_type = message_types[0] if len(message_types) == 1 else "mixed"
+    structured_record = {
+        "message_id": message_id,
+        "timestamp": timestamp,
+        "sender_qq": sender_qq,
+        "sender_id": sender_qq,
+        "sender_name": sender_name,
+        "message_type": message_type,
+        "segments": segments,
+        "message_types": message_types,
+        "reply_message_id": reply_message_id,
+        "reply_text": reply_text,
+        "reply_user": reply_user,
+        "mentions": mentions,
+    }
 
     return {
         "text": text_message,
@@ -220,7 +255,57 @@ async def format_message(event, bot) -> dict:
         "mentions": mentions,
         "reply_user": reply_user,
         "current_user": current_user,
+        "message_id": message_id,
+        "timestamp": timestamp,
+        "sender_qq": sender_qq,
+        "sender_id": sender_qq,
+        "message_type": message_type,
+        "reply_message_id": reply_message_id,
+        "message_types": message_types,
+        "structured_record": structured_record,
     }
+
+
+def render_structured_message_to_plain(record: dict, mode: str = "group_context") -> str:
+    """将结构化消息记录渲染为纯文本，供 LLM 上下文使用。"""
+    if not record:
+        return ""
+
+    timestamp = int(record.get("timestamp") or 0)
+    if timestamp > 0:
+        ts = datetime.datetime.fromtimestamp(timestamp).strftime("%Y-%m-%d %H:%M:%S")
+    else:
+        ts = "未知时间"
+    prefix = f"[{ts}]"
+
+    sender_name = record.get("sender_name") or record.get("sender_qq") or "未知用户"
+    segments = record.get("segments") or []
+    parts = []
+    for seg in segments:
+        seg_type = seg.get("type")
+        if seg_type == "text":
+            text = seg.get("text", "")
+            if text:
+                parts.append(text)
+        elif seg_type == "image":
+            parts.append("[图片]")
+        elif seg_type == "at":
+            parts.append(f"@{seg.get('name') or seg.get('qq') or '提及对象'}")
+        else:
+            parts.append(f"[{seg_type or '未知类型'}]")
+
+    body = "".join(parts).strip()
+    reply_text = (record.get("reply_text") or "").strip()
+    reply_user = record.get("reply_user") or {}
+    if reply_text:
+        reply_name = reply_user.get("name") or reply_user.get("qq") or "被引用者"
+        body = f"[引用消息: {reply_name}说「{reply_text}」] {body}".strip()
+
+    if mode == "llm_user":
+        return f"{prefix} {body}".strip()
+    if mode == "assistant_history":
+        return f"{prefix} {body}".strip()
+    return f"{prefix} [{sender_name}] {body}".strip()
 
 
 async def get_member_name(group: int, sender_id: int, bot) -> str:  # 将QQ号转换成昵称
