@@ -18,6 +18,7 @@ from .utils import (
     parse_emotion,
     get_session,
     render_structured_message_to_plain,
+    append_llm_debug_record,
 )
 import random
 from .tool_manager import tool_manager
@@ -40,6 +41,7 @@ class MoeLlm:
         format_message_dict: dict,
         is_objective: bool = False,
         temperament="默认",
+        respect_should_reply: bool = False,
     ):
         self.bot = bot
         self.event = event
@@ -47,6 +49,7 @@ class MoeLlm:
         self.user_id = event.user_id
         self.is_objective = is_objective
         self.temperament = temperament
+        self.respect_should_reply = respect_should_reply
         self.model_info = {}
         self.emotion_flag = False  # 判断本次对话是否发送表情包
         self.prompt = temperament_manager.get_temperament_prompt(temperament)
@@ -64,7 +67,7 @@ class MoeLlm:
 
     def prompt_handler(self):
         """处理动态上下文（时间、状态、群聊记录、工具记忆）"""
-        dynamic_context_parts = ["<meta_info>"]
+        dynamic_context_parts = ["<conversation_context>"]
         user_id = self.event.sender.card or self.event.sender.nickname
         # 仅当不是"ai助手"时，才注入性格设定、表情包和群聊/私聊环境上下文
         if self.temperament != "ai助手":
@@ -76,9 +79,11 @@ class MoeLlm:
                 emotion_prompt = f"回复时根据回答内容，发送表情包，每次回复最多发一个表情包，格式为中括号+表情包名字，如：[表情包名字]。可选表情有{get_emotions_names()}"
 
             if hasattr(self.event, "group_id"):
-                dynamic_context_parts.append(f"Environment: QQ Group.{emotion_prompt}")
+                dynamic_context_parts.append(
+                    f"你的目标是作为 QQ 群成员自然参与对话。{emotion_prompt}"
+                )
+                dynamic_context_parts.append("以下是发言历史记录：")
                 if context_dict[self.event.group_id]:
-                    dynamic_context_parts.append("Recent_Chat_Log:")
                     context_dict_ = list(context_dict[self.event.group_id])[:-1]
                     rendered_logs = []
                     for item in context_dict_:
@@ -90,7 +95,9 @@ class MoeLlm:
                             )
                         else:
                             rendered_logs.append(str(item))
-                    dynamic_context_parts.append("\n".join(rendered_logs))
+                    dynamic_context_parts.append(
+                        "\n".join(rendered_logs) if rendered_logs else "（暂无历史发言）"
+                    )
             else:
                 dynamic_context_parts.append(
                     f"Environment: Private Chat.{emotion_prompt}"
@@ -107,7 +114,7 @@ class MoeLlm:
                 "When a message contains 引用消息, answer 当前提问者, "
                 "not the quoted speaker, unless the user explicitly asks to reply to the quoted speaker."
             )
-        dynamic_context_parts.append("</meta_info>\n")
+        dynamic_context_parts.append("</conversation_context>\n")
         self.dynamic_context = "\n".join(dynamic_context_parts)
 
     def _record_token_usage(self, usage: dict):
@@ -219,6 +226,7 @@ class MoeLlm:
     async def stream_llm_chat(
         self, session, url, headers, data, proxy, is_segment=False, timeout=None
     ) -> tuple[bool, str, list, str]:
+        self._last_llm_api_response = None
         # 流式响应内容
         buffer = []
         assistant_result = []  # 后处理助手回复
@@ -364,6 +372,11 @@ class MoeLlm:
 
                 if result := result.strip():
                     result = await self.send_emotion_message(result)
+                    self._last_llm_api_response = {
+                        "stream": True,
+                        "content": "".join(assistant_result) + result,
+                        "reasoning_content": "".join(reasoning_buffer),
+                    }
                     return (
                         True,
                         "".join(assistant_result) + result,
@@ -371,6 +384,11 @@ class MoeLlm:
                         "".join(reasoning_buffer),
                     )
                 elif is_second_send:
+                    self._last_llm_api_response = {
+                        "stream": True,
+                        "content": "".join(assistant_result),
+                        "reasoning_content": "".join(reasoning_buffer),
+                    }
                     return (
                         True,
                         "".join(assistant_result),
@@ -379,6 +397,10 @@ class MoeLlm:
                     )
             else:
                 error_text = await resp.text()
+                self._last_llm_api_response = {
+                    "status": resp.status,
+                    "error_text": error_text,
+                }
                 logger.warning(f"API返回非200状态码 {resp.status}: {error_text}")
                 detail = self._extract_api_error_detail(error_text)
                 error_reply = f"API请求异常 (HTTP {resp.status})"
@@ -392,6 +414,7 @@ class MoeLlm:
     async def none_stream_llm_chat(
         self, session, url, headers, data, proxy, timeout=None
     ) -> tuple[bool, str, list, str]:
+        self._last_llm_api_response = None
         async with session.post(
             url=url, json=data, headers=headers, proxy=proxy, timeout=timeout
         ) as resp:
@@ -399,6 +422,10 @@ class MoeLlm:
                 return False, error_msg, None, ""
             if resp.status != 200:
                 error_text = await resp.text()
+                self._last_llm_api_response = {
+                    "status": resp.status,
+                    "error_text": error_text,
+                }
                 logger.warning(f"API返回非200状态码 {resp.status}: {error_text}")
                 detail = self._extract_api_error_detail(error_text)
                 error_reply = f"API返回异常 (HTTP {resp.status})"
@@ -408,6 +435,7 @@ class MoeLlm:
                     )
                 return False, error_reply, None, ""
             response = await resp.json()
+            self._last_llm_api_response = response
             if not response:
                 logger.warning("API返回空响应")
                 return False, "API返回异常：响应体为空", None, ""
@@ -846,6 +874,9 @@ class MoeLlm:
         prep_result = await self._prepare_model_info(plain)
         if isinstance(prep_result, str):
             return prep_result
+        if self.respect_should_reply and not getattr(self, "should_reply", True):
+            logger.info("分类模型判断无需回复，本轮主动触发已跳过。")
+            return False
 
         self.prompt_handler()
         supports_tools = model_selector.get_use_tools() and not self.model_info.get(
@@ -899,6 +930,7 @@ class MoeLlm:
                     )
                     await asyncio.sleep(2 ** (retry_times + 1))
                 try:
+                    request_snapshot = json.loads(json.dumps(data, ensure_ascii=False))
                     self._log_llm_request_payload(
                         data, tool_round=tool_round, retry_times=retry_times
                     )
@@ -931,11 +963,53 @@ class MoeLlm:
                             self.model_info.get("proxy"),
                             llm_timeout,
                         )
+                    append_llm_debug_record(
+                        "chat",
+                        request=request_snapshot,
+                        response={
+                            "success": success,
+                            "content": result_text,
+                            "tool_calls": tool_calls,
+                            "reasoning_content": reasoning_content,
+                            "raw": getattr(self, "_last_llm_api_response", None),
+                        },
+                        meta={
+                            "model": self.model_info["model"],
+                            "stream": current_stream_flag,
+                            "tool_round": tool_round,
+                            "retry": retry_times + 1,
+                            "temperament": self.temperament,
+                        },
+                    )
                     if success:
                         break
                 except TimeoutError:
                     result_text = "网络超时呐，多半是api反应太慢（"
+                    append_llm_debug_record(
+                        "chat",
+                        request=locals().get("request_snapshot", data),
+                        meta={
+                            "model": self.model_info["model"],
+                            "stream": current_stream_flag,
+                            "tool_round": tool_round,
+                            "retry": retry_times + 1,
+                            "temperament": self.temperament,
+                        },
+                        error=result_text,
+                    )
                 except Exception:
+                    append_llm_debug_record(
+                        "chat",
+                        request=locals().get("request_snapshot", data),
+                        meta={
+                            "model": self.model_info["model"],
+                            "stream": current_stream_flag,
+                            "tool_round": tool_round,
+                            "retry": retry_times + 1,
+                            "temperament": self.temperament,
+                        },
+                        error=traceback.format_exc(),
+                    )
                     logger.warning(str(send_message_list))
                     logger.error(traceback.format_exc())
                     continue

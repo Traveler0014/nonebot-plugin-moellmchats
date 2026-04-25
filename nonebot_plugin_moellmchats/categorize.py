@@ -5,7 +5,7 @@ import traceback
 import aiohttp
 from .model_selector import model_selector
 from .tool_manager import tool_manager
-from .utils import get_session
+from .utils import get_session, append_llm_debug_record
 
 
 class Categorize:
@@ -96,10 +96,28 @@ class Categorize:
                         # 如果请求因为 response_format 返回 400，主动触发异常进入兜底重试
                         if resp.status == 400 and try_times == 0:
                             err_text = await resp.text()
+                            append_llm_debug_record(
+                                "category",
+                                request=current_data,
+                                meta={
+                                    "model": category_model_config["model"],
+                                    "retry": try_times + 1,
+                                },
+                                error=err_text,
+                            )
                             logger.info(f"模型不支持结构化输出或参数异常，将降级重试。详情: {err_text}")
                             raise ValueError("Model does not support json_object format")
                         
                         response = await resp.json()
+                        append_llm_debug_record(
+                            "category",
+                            request=current_data,
+                            response=response,
+                            meta={
+                                "model": category_model_config["model"],
+                                "retry": try_times + 1,
+                            },
+                        )
                         
                 if choices := response.get("choices"):
                     raw_result = choices[0]["message"]["content"]

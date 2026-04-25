@@ -66,6 +66,7 @@ group_active_until = defaultdict(int)
 group_last_message_at = defaultdict(int)
 group_last_event: dict[int, GroupMessageEvent] = {}
 group_running_locks: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
+group_pending_active_tasks: dict[int, asyncio.Task] = {}
 ACTIVE_WINDOW_SECONDS = 300
 
 message_matcher = on_message(permission=GROUP, priority=1, block=False)
@@ -95,6 +96,20 @@ def _is_group_active(group_id: int) -> bool:
     return time.time() <= group_active_until.get(group_id, 0)
 
 
+def _cancel_pending_active_reply(group_id: int):
+    task = group_pending_active_tasks.pop(group_id, None)
+    if task and not task.done():
+        task.cancel()
+
+
+async def active_chat_rule(bot: Bot, event: MessageEvent) -> bool:
+    if not isinstance(event, GroupMessageEvent):
+        return False
+    if getattr(event, "to_me", False):
+        return False
+    return _is_group_active(event.group_id)
+
+
 def _has_trigger_payload(format_message_dict: dict) -> bool:
     if not format_message_dict:
         return False
@@ -118,8 +133,8 @@ def _append_bot_record_to_context(bot: Bot, event: MessageEvent, user_id: int):
     record = {
         "message_id": "",
         "timestamp": int(time.time()),
-        "sender_qq": str(bot.self_id),
-        "sender_id": str(bot.self_id),
+        "sender_qq": "ME",
+        "sender_id": "ME",
         "sender_name": "Bot",
         "message_type": "text",
         "segments": [{"type": "text", "text": assistant_content or "（机器人已回复）"}],
@@ -298,6 +313,7 @@ async def handle_llm(
     format_message_dict: dict | None = None,
     is_ai=False,
     skip_cd: bool = False,
+    respect_should_reply: bool = False,
 ):
     if format_message_dict is None:
         format_message_dict = await format_message(event, bot)
@@ -339,7 +355,13 @@ async def handle_llm(
             else:
                 await bot.send(event, "出错了，赶快喊机器人主人来修复一下吧~")
             return False
-    llm_chat = llm.MoeLlm(bot, event, format_message_dict, temperament=temp)
+    llm_chat = llm.MoeLlm(
+        bot,
+        event,
+        format_message_dict,
+        temperament=temp,
+        respect_should_reply=respect_should_reply,
+    )
     group_lock = None
     if isinstance(event, GroupMessageEvent):
         group_lock = group_running_locks[event.group_id]
@@ -380,25 +402,64 @@ llm_matcher = on_message(
 
 @llm_matcher.handle()
 async def _(bot: Bot, event: MessageEvent):
+    if isinstance(event, GroupMessageEvent):
+        _cancel_pending_active_reply(event.group_id)
     format_message_dict = await format_message(event, bot)
     if not _has_trigger_payload(format_message_dict):
         await llm_matcher.finish(Message(random.choice(get_reply_messages("hello"))))
     await handle_llm(bot, event, llm_matcher, format_message_dict, is_ai=False)
 
 
-active_llm_matcher = on_message(permission=GROUP, priority=100, block=True)
+async def _run_aggregated_active_reply(bot: Bot, group_id: int):
+    delay = random.randint(5, 60)
+    try:
+        await asyncio.sleep(delay)
+        if not _is_group_active(group_id):
+            return
+        event = group_last_event.get(group_id)
+        if event is None:
+            return
+        if group_running_locks[group_id].locked():
+            return
+        format_message_dict = await format_message(event, bot)
+        if not _has_trigger_payload(format_message_dict):
+            return
+        await handle_llm(
+            bot,
+            event,
+            matcher=None,
+            format_message_dict=format_message_dict,
+            is_ai=False,
+            skip_cd=True,
+            respect_should_reply=True,
+        )
+    except asyncio.CancelledError:
+        return
+    finally:
+        current_task = asyncio.current_task()
+        if group_pending_active_tasks.get(group_id) is current_task:
+            group_pending_active_tasks.pop(group_id, None)
+
+
+active_llm_matcher = on_message(
+    rule=active_chat_rule,
+    permission=GROUP,
+    priority=100,
+    block=True,
+)
 
 
 @active_llm_matcher.handle()
 async def _(bot: Bot, event: GroupMessageEvent):
-    if getattr(event, "to_me", False):
-        return
-    if not _is_group_active(event.group_id):
-        return
     format_message_dict = await format_message(event, bot)
     if not _has_trigger_payload(format_message_dict):
         return
-    await handle_llm(bot, event, active_llm_matcher, format_message_dict, is_ai=False)
+    task = group_pending_active_tasks.get(event.group_id)
+    if task and not task.done():
+        return
+    group_pending_active_tasks[event.group_id] = asyncio.create_task(
+        _run_aggregated_active_reply(bot, event.group_id)
+    )
 
 
 if config_parser.get_config("fastai_enabled"):
@@ -595,6 +656,7 @@ async def _inspect_group_contexts():
             format_message_dict=format_message_dict,
             is_ai=False,
             skip_cd=True,
+            respect_should_reply=True,
         )
 
 
@@ -693,6 +755,10 @@ async def _():
     group_active_until.clear()
     group_last_message_at.clear()
     group_last_event.clear()
+    for task in group_pending_active_tasks.values():
+        if not task.done():
+            task.cancel()
+    group_pending_active_tasks.clear()
 
     await reset_all_matcher.finish("已清空所有用户的上下文及群聊环境记忆！")
 

@@ -1,5 +1,6 @@
 import nonebot
 import datetime
+import ujson as json
 from nonebot.log import logger
 from .config import config_parser, config_path
 from random import choice
@@ -19,6 +20,31 @@ except ImportError:
 Bot_NICKNAME: str = list(nonebot.get_driver().config.nickname)[0]  # bot的nickname
 # 表情包名字缓存
 _emotions_cache = None
+llm_debug_records_path = config_path / "llm_debug_records.jsonl"
+
+
+def append_llm_debug_record(
+    kind: str,
+    request: dict,
+    response: dict | None = None,
+    meta: dict | None = None,
+    error: str | None = None,
+):
+    """把 LLM 请求与响应写入 JSONL，供后续分析和 mock 使用。"""
+    record = {
+        "created_at": datetime.datetime.now().isoformat(timespec="seconds"),
+        "kind": kind,
+        "meta": meta or {},
+        "request": request,
+        "response": response,
+        "error": error,
+    }
+    try:
+        llm_debug_records_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(llm_debug_records_path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except Exception:
+        logger.warning(f"写入 LLM 调试记录失败:\n{format_exc()}")
 
 
 # 戳和hello消息
@@ -279,6 +305,7 @@ def render_structured_message_to_plain(record: dict, mode: str = "group_context"
     prefix = f"[{ts}]"
 
     sender_name = record.get("sender_name") or record.get("sender_qq") or "未知用户"
+    sender_qq = record.get("sender_qq") or record.get("sender_id") or "unknown"
     segments = record.get("segments") or []
     parts = []
     for seg in segments:
@@ -301,11 +328,8 @@ def render_structured_message_to_plain(record: dict, mode: str = "group_context"
         reply_name = reply_user.get("name") or reply_user.get("qq") or "被引用者"
         body = f"[引用消息: {reply_name}说「{reply_text}」] {body}".strip()
 
-    if mode == "llm_user":
-        return f"{prefix} {body}".strip()
-    if mode == "assistant_history":
-        return f"{prefix} {body}".strip()
-    return f"{prefix} [{sender_name}] {body}".strip()
+    header = f"{prefix}[{sender_name}][{sender_qq}]:"
+    return f"{header}\n{body}".strip()
 
 
 async def get_member_name(group: int, sender_id: int, bot) -> str:  # 将QQ号转换成昵称

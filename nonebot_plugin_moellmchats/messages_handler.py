@@ -21,6 +21,13 @@ def _flatten_tool_messages(tool_messages: list) -> dict:
     return {"role": "assistant", "content": "\n".join(parts)} if parts else None
 
 
+def _public_message(msg: dict) -> dict:
+    """移除仅供本地索引的结构化字段，避免泄漏到 LLM payload。"""
+    public = dict(msg or {})
+    public.pop("structured_record", None)
+    return public
+
+
 class MessagesEntity:
     def __init__(self, timestamp):
         self.timestamp = timestamp
@@ -115,31 +122,12 @@ class MessagesHandler:
 
     def get_send_message_list(self, supports_tools: bool = True) -> list:
         result = []
-        for messages_entity in self.messages_entity_list:
-            user_msg = dict(messages_entity.get_user_msg() or {})
-            if user_msg.get("structured_record"):
-                user_msg["content"] = render_structured_message_to_plain(
-                    user_msg["structured_record"], mode="llm_user"
-                )
-            result.append(user_msg)
-            # 插入该轮的工具交换消息（如有）
-            if messages_entity.tool_messages:
-                if supports_tools:
-                    result.extend(messages_entity.tool_messages)
-                elif flattened := _flatten_tool_messages(messages_entity.tool_messages):
-                    result.append(flattened)
-            ast_msg = dict(messages_entity.get_assistant_msg() or {})
-            # 拦截历史记录中的空 content，替换为占位符，防止触发 400
-            if "content" not in ast_msg or not ast_msg["content"]:
-                ast_msg["content"] = "（执行完毕）"
-            result.append(ast_msg)
-
         current_user_msg = dict(self.messages_entity.get_user_msg() or {})
         if current_user_msg.get("structured_record"):
             current_user_msg["content"] = render_structured_message_to_plain(
                 current_user_msg["structured_record"], mode="llm_user"
             )
-        result.append(current_user_msg)
+        result.append(_public_message(current_user_msg))
         return result
 
     # 后处理
